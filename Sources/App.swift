@@ -11,6 +11,12 @@ let kPort: UInt16 = 47233
 
 // MARK: - App 入口
 
+/// 全局方向锁：UIApplicationDelegate 的 window 级回调最可靠，
+/// 控制器里的 supportedInterfaceOrientations 在部分系统上会被忽略
+enum PKOrientation {
+    static var mask: UIInterfaceOrientationMask = .landscape
+}
+
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
@@ -21,7 +27,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         w.rootViewController = GameViewController()
         w.makeKeyAndVisible()
         window = w
+        // 迁移：之前自定义小游戏是塞 localStorage（iOS 只有 ~5MB，装到第 2 个就满）
+        // 改成走文件桥后，需要清掉 cgpreset 版本标记，才会重新往新存储里装一遍
+        let d = UserDefaults.standard
+        if !d.bool(forKey: "pk_cgfiles_migrated") {
+            d.removeObject(forKey: "pk_cgpreset")
+            d.set(true, forKey: "pk_cgfiles_migrated")
+        }
         return true
+    }
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        return PKOrientation.mask
     }
 }
 
@@ -33,9 +51,9 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let server = PKServer()
     private let bridge = PKBridge()
 
-    /// 当前允许的方向（对应安卓 setRequestedOrientation）
-    /// 1 = 锁横屏（SCREEN_ORIENTATION_SENSOR_LANDSCAPE），0 = 跟随传感器（SCREEN_ORIENTATION_SENSOR）
-    private var orientMask: UIInterfaceOrientationMask = .landscape
+    /// 页面加载完后是否已经因转屏重载过一次（只重载一次，避免死循环）
+    private var didReloadForRotation = false
+    private var pageReady = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -96,7 +114,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { orientMask }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { PKOrientation.mask }
     override var shouldAutorotate: Bool { true }
 
     override func viewDidLayoutSubviews() {
@@ -104,54 +122,80 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if webView != nil { webView.frame = view.bounds }
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        // 启动时按当前掩码把界面转正（默认横屏），防止先以竖屏视口渲染
-        if #available(iOS 16.0, *) {
-            setNeedsUpdateOfSupportedInterfaceOrientations()
-            view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: orientMask)) { _ in }
-        } else {
-            UIDevice.current.setValue(UIInterfaceOrientation.landscapeRight.rawValue, forKey: "orientation")
-            UINavigationController.attemptRotationToDeviceOrientation()
-        }
+    override func viewWillTransition(to size: CGSize,
+                                     with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { _ in
+            self.webView.frame = CGRect(origin: .zero, size: size)
+        }, completion: { _ in
+            self.webView.frame = self.view.bounds
+            self.pushViewportToPage()
+            // 启动时是先按竖屏视口渲染的，转过来后让页面按横屏重新算一遍布局
+            if !self.didReloadForRotation && self.pageReady {
+                self.didReloadForRotation = true
+                self.webView.evaluateJavaScript("location.reload();", completionHandler: nil)
+            }
+        })
+    }
+
+    private func pushViewportToPage() {
+        let js = """
+        (function(){
+          var d=document.documentElement,b=document.body;
+          if(d){d.style.height='100%';d.style.width='100%';}
+          if(b){b.style.height='100%';b.style.width='100%';}
+          window.dispatchEvent(new Event('resize'));
+          window.dispatchEvent(new Event('orientationchange'));
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     /// 对应安卓 AndroidApp.setOrientation(n)：1 = 锁横屏，0 = 跟随传感器
     func setOrientation(_ n: Int) {
         let mask: UIInterfaceOrientationMask = (n == 1) ? .landscape : .allButUpsideDown
-        orientMask = mask
+        PKOrientation.mask = mask
 
+        // 1) 窗口级掩码
+        setNeedsUpdateOfSupportedInterfaceOrientations()
+        // 2) iOS16+ 主动请求几何更新（scene 存在时）
         if #available(iOS 16.0, *) {
-            setNeedsUpdateOfSupportedInterfaceOrientations()
-            if let scene = view.window?.windowScene {
+            if let scene = activeScene() {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
                     print("[orient] geometry error:", err)
                 }
-                // 部分系统要连窗口根控制器一起刷新
-                if let root = scene.windows.first?.rootViewController {
-                    root.setNeedsUpdateOfSupportedInterfaceOrientations()
-                }
             }
-        } else {
-            let raw = (mask == .landscape) ? UIInterfaceOrientation.landscapeRight.rawValue
-                                           : UIInterfaceOrientation.portrait.rawValue
-            UIDevice.current.setValue(raw, forKey: "orientation")
-            UINavigationController.attemptRotationToDeviceOrientation()
         }
+        // 3) 老办法兜底：强制再算一次旋转
+        UIDevice.current.setValue(
+            (mask == .landscape) ? UIInterfaceOrientation.landscapeRight.rawValue
+                                 : UIInterfaceOrientation.portrait.rawValue,
+            forKey: "orientation")
+        UIViewController.attemptRotationToDeviceOrientation()
 
-        // 等转屏动画结束再把新尺寸推给网页，避免游戏按旧视口排版
+        // 4) 转屏动画结束后把新视口推给网页
         for t in [0.25, 0.5, 0.9] {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) {
                 self.webView.frame = self.view.bounds
-                self.webView.evaluateJavaScript(
-                    "window.dispatchEvent(new Event('resize'));" +
-                    "window.dispatchEvent(new Event('orientationchange'));",
-                    completionHandler: nil)
+                self.pushViewportToPage()
             }
         }
     }
 
+    private func activeScene() -> UIWindowScene? {
+        if let s = view.window?.windowScene { return s }
+        if let s = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) { return s }
+        return UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+    }
+
     // MARK: 页面回调
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pageReady = true
+        pushViewportToPage()
+    }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         // 本地服务偶尔还在起，重试一次
@@ -440,6 +484,20 @@ final class PKBridge {
         send: function (s) { return rpc('netSend', [s]); },
         list: function () { return rpc('netList', []); }
       };
+      window.AndroidFile = {
+        gamesList: function () { var r = rpc('fList', []); return r === null ? '[]' : String(r); },
+        gamesFiles: function (id) { var r = rpc('fFiles', [id]); return r === null ? '[]' : String(r); },
+        gamesSize: function (id, p) { var r = rpc('fSize', [id, p]); return r === null ? -1 : Number(r); },
+        gamesRead: function (id, p, o, n) { var r = rpc('fRead', [id, p, o || 0, n || 0]); return r === null ? '' : String(r); },
+        gamesWrite: function (id, p, b64) { var r = rpc('fWrite', [id, p, b64]); return r === null ? 0 : Number(r); },
+        gamesDel: function (id) { var r = rpc('fDel', [id]); return r === null ? 0 : Number(r); },
+        gamesStat: function (id) { var r = rpc('fStat', [id]); return r === null ? '{}' : String(r); },
+        gamesFree: function () { var r = rpc('fFree', []); return r === null ? 0 : Number(r); },
+        gamesShareText: function (id) { return 0; },
+        gamesShareZip: function (id) { return 0; },
+        copyText: function (t) { rpc('copyText', [t]); return 1; },
+        file: function (a, b) { return ''; }
+      };
       window.AndroidPkf = window.AndroidPkf || {
         init: function () { return rpc('pkfInit', []); },
         move: function (f) { return rpc('pkfMove', [f]); }
@@ -501,6 +559,25 @@ final class PKBridge {
         case "exit":
             DispatchQueue.main.async { exit(0) }
             result = NSNull()
+        case "fList":
+            result = PKFileStore.shared.listJSON()
+        case "fFiles":
+            result = PKFileStore.shared.filesJSON(s(0))
+        case "fSize":
+            result = PKFileStore.shared.size(s(0), s(1))
+        case "fRead":
+            result = PKFileStore.shared.readB64(s(0), s(1), i(2), i(3)) ?? ""
+        case "fWrite":
+            result = PKFileStore.shared.write(s(0), s(1), s(2)) ? 1 : 0
+        case "fDel":
+            result = PKFileStore.shared.remove(s(0)) ? 1 : 0
+        case "fStat":
+            result = PKFileStore.shared.statJSON(s(0))
+        case "fFree":
+            result = PKFileStore.shared.freeBytes()
+        case "copyText":
+            DispatchQueue.main.async { UIPasteboard.general.string = s(0) }
+            result = 1
         default:
             // 未实现（二期联机等）统一返回空串，避免 JS 侧报错
             print("[bridge] 未实现:", fn)
@@ -511,5 +588,117 @@ final class PKBridge {
 
     private func json(_ d: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: d)) ?? Data("{}".utf8)
+    }
+}
+
+
+// MARK: - 自定义小游戏文件存储（对应安卓 AndroidFile.games*）
+/// 安卓把每个自定义游戏包放在私有目录；iOS 这里放 Documents/PKGames/<id>/<相对路径>
+final class PKFileStore {
+
+    static let shared = PKFileStore()
+
+    private let root: URL = {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let u = docs.appendingPathComponent("PKGames", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }()
+
+    private let fm = FileManager.default
+
+    private func safe(_ x: String) -> String? {
+        var t = x.replacingOccurrences(of: "\\", with: "/")
+        while t.hasPrefix("/") { t.removeFirst() }
+        let parts = t.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if parts.isEmpty { return nil }
+        for p in parts where p == ".." || p == "." { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    private func pkgDir(_ id: String) -> URL? {
+        guard let id2 = safe(id) else { return nil }
+        return root.appendingPathComponent(id2, isDirectory: true)
+    }
+
+    func listJSON() -> String {
+        let items = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        let ids = items.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }.map { $0.lastPathComponent }.sorted()
+        return jsonString(ids)
+    }
+
+    private func allFiles(_ dir: URL, base: String) -> [String] {
+        var out: [String] = []
+        guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.isDirectoryKey]) else { return out }
+        for case let u as URL in en {
+            let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir { continue }
+            let full = u.path
+            let rel = String(full.dropFirst(base.count + 1))
+            out.append(rel)
+        }
+        return out.sorted()
+    }
+
+    func filesJSON(_ id: String) -> String {
+        guard let d = pkgDir(id), fm.fileExists(atPath: d.path) else { return "[]" }
+        return jsonString(allFiles(d, base: d.path))
+    }
+
+    private func fileURL(_ id: String, _ path: String) -> URL? {
+        guard let d = pkgDir(id), let rel = safe(path) else { return nil }
+        return d.appendingPathComponent(rel)
+    }
+
+    func size(_ id: String, _ path: String) -> Int {
+        guard let u = fileURL(id, path),
+              let a = try? fm.attributesOfItem(atPath: u.path),
+              let n = a[.size] as? Int else { return -1 }
+        return n
+    }
+
+    func readB64(_ id: String, _ path: String, _ off: Int, _ len: Int) -> String? {
+        guard let u = fileURL(id, path), let data = try? Data(contentsOf: u) else { return nil }
+        let start = max(0, min(off, data.count))
+        let end = len > 0 ? min(data.count, start + len) : data.count
+        return data.subdata(in: start..<end).base64EncodedString()
+    }
+
+    func write(_ id: String, _ path: String, _ b64: String) -> Bool {
+        guard let u = fileURL(id, path), let data = Data(base64Encoded: b64) else { return false }
+        do {
+            try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: u, options: .atomic)
+            return true
+        } catch { return false }
+    }
+
+    func remove(_ id: String) -> Bool {
+        guard let d = pkgDir(id) else { return false }
+        do { try fm.removeItem(at: d); return true } catch { return false }
+    }
+
+    /// 每个包的文件数 + 总字节，给界面统计用
+    func statJSON(_ id: String) -> String {
+        guard let d = pkgDir(id), fm.fileExists(atPath: d.path) else {
+            return jsonString(["files": 0, "bytes": 0])
+        }
+        let fs = allFiles(d, base: d.path)
+        var total = 0
+        for f in fs { total += max(0, size(id, f)) }
+        return jsonString(["files": fs.count, "bytes": total])
+    }
+
+    func freeBytes() -> Int {
+        let v = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity ?? 0
+        return v
+    }
+
+    private func jsonString(_ o: Any) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: o),
+              let s = String(data: d, encoding: .utf8) else { return "[]" }
+        return s
     }
 }
