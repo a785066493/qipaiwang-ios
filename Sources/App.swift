@@ -90,6 +90,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         server.bridge = bridge
         bridge.webView = webView
         bridge.host = self
+        PKNet.shared.webView = webView
 
         server.start { ok in
             DispatchQueue.main.async {
@@ -197,6 +198,8 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageReady = true
         pushViewportToPage()
+        // 页面自己的脚本可能会覆盖 AndroidNet，这里再装一次（联机必须用本机 TCP/UDP 实现）
+        webView.evaluateJavaScript("window.__pkInstallNet&&window.__pkInstallNet();", completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -478,14 +481,34 @@ final class PKBridge {
         setPtAll: function (n) { rpc('setPtAll', [n]); },
         exit: function () { rpc('exit', []); }
       };
-      window.AndroidNet = window.AndroidNet || {
-        start: function () { return rpc('netStart', []); },
-        stop: function () { rpc('netStop', []); },
-        scan: function () { return rpc('netScan', []); },
-        connect: function (h) { return rpc('netConnect', [h]); },
-        send: function (s) { return rpc('netSend', [s]); },
-        list: function () { return rpc('netList', []); }
+      window.__pkNetImpl = {
+        info: function () {
+          var r = rpc('netInfo', []);
+          if (typeof r === 'string') { try { r = JSON.parse(r); } catch (e) { r = null; } }
+          return r || { ips: [], bt: false, btOn: false, btPerm: false, lanPerm: true, web: 0 };
+        },
+        lanRequest: function () { rpc('netLanPerm', []); },
+        btRequest: function () { rpc('netBtPerm', []); },
+        btEnable: function () { rpc('netBtEnable', []); },
+        btDiscoverable: function (sec) { rpc('netBtVis', [sec || 300]); },
+        hostStart: function (kind, name) { rpc('netHostStart', [kind || 'lan', name || '']); },
+        hostClose: function (kind) { rpc('netHostClose', [kind || 'lan']); },
+        hostStop: function () { rpc('netHostStop', []); },
+        hostSend: function (cid, msg) { rpc('netHostSend', [String(cid), String(msg)]); },
+        hostKick: function (cid) { rpc('netHostKick', [String(cid)]); },
+        discover: function (kind) { rpc('netDiscover', [kind || 'lan']); },
+        connect: function (kind, addr) { rpc('netConnect', [kind || 'lan', String(addr)]); },
+        clientSend: function (msg) { rpc('netClientSend', [String(msg)]); },
+        clientClose: function () { rpc('netClientClose', []); },
+        clientBye: function (msg) { rpc('netClientBye', [String(msg)]); },
+        start: function () { return 1; },
+        stop: function () { rpc('netHostStop', []); },
+        scan: function () { rpc('netDiscover', ['lan']); },
+        send: function (msg) { rpc('netClientSend', [String(msg)]); },
+        list: function () { return ''; }
       };
+      window.__pkInstallNet = function () { window.AndroidNet = window.__pkNetImpl; };
+      window.__pkInstallNet();
       window.AndroidFile = {
         gamesList: function () { var r = rpc('fList', []); return r === null ? '[]' : String(r); },
         gamesFiles: function (id) { var r = rpc('fFiles', [id]); return r === null ? '[]' : String(r); },
@@ -580,6 +603,53 @@ final class PKBridge {
         case "copyText":
             DispatchQueue.main.async { UIPasteboard.general.string = s(0) }
             result = 1
+        case "netInfo":
+            result = PKNet.shared.infoJSON()
+        case "netLanPerm":
+            let js = "window.__pkLanPerm&&window.__pkLanPerm(true);"
+            DispatchQueue.main.async { [weak self] in self?.webView?.evaluateJavaScript(js, completionHandler: nil) }
+            result = NSNull()
+        case "netBtPerm":
+            PKNet.shared.emit(["t": "perm", "ok": false])
+            PKNet.shared.emit(["t": "error", "msg": "iOS 版暂不支持蓝牙联机，请用「热点 / WiFi」"])
+            result = NSNull()
+        case "netBtEnable":
+            PKNet.shared.emit(["t": "bt_on", "ok": false])
+            result = NSNull()
+        case "netBtVis":
+            PKNet.shared.emit(["t": "error", "msg": "iOS 版暂不支持蓝牙联机，请用「热点 / WiFi」"])
+            PKNet.shared.emit(["t": "bt_visible", "ok": false, "sec": 0])
+            result = NSNull()
+        case "netHostStart":
+            PKNet.shared.hostStart(kind: s(0), name: s(1))
+            result = NSNull()
+        case "netHostClose":
+            PKNet.shared.hostClose(kind: s(0))
+            result = NSNull()
+        case "netHostStop":
+            PKNet.shared.hostStop()
+            result = NSNull()
+        case "netHostSend":
+            PKNet.shared.hostSend(cid: s(0), msg: s(1))
+            result = NSNull()
+        case "netHostKick":
+            PKNet.shared.hostKick(cid: s(0))
+            result = NSNull()
+        case "netDiscover":
+            PKNet.shared.discover(kind: s(0))
+            result = NSNull()
+        case "netConnect":
+            PKNet.shared.connect(kind: s(0), addr: s(1))
+            result = NSNull()
+        case "netClientSend":
+            PKNet.shared.clientSend(s(0))
+            result = NSNull()
+        case "netClientClose":
+            PKNet.shared.clientClose()
+            result = NSNull()
+        case "netClientBye":
+            PKNet.shared.clientBye(s(0))
+            result = NSNull()
         default:
             // 未实现（二期联机等）统一返回空串，避免 JS 侧报错
             print("[bridge] 未实现:", fn)
@@ -702,5 +772,529 @@ final class PKFileStore {
         guard let d = try? JSONSerialization.data(withJSONObject: o),
               let s = String(data: d, encoding: .utf8) else { return "[]" }
         return s
+    }
+}
+
+// MARK: - 联机（对应安卓 AndroidNet：热点/WiFi 走 TCP 47231 + UDP 广播 47232）
+/// 安卓端协议：房主 TCP 监听 47231（行分帧 JSON + '\n'），每秒往 UDP 47232 广播 "PKHOLDEM1|房间名|端口"；
+/// 客人在 47232 被动收 16 秒。这里用 Network.framework 做 TCP、BSD socket 做广播收发，事件经 window.__pkNet 回传。
+final class PKNet {
+
+    static let shared = PKNet()
+
+    weak var webView: WKWebView?
+
+    private let q = DispatchQueue(label: "pk.net")
+    private let lk = NSLock()
+
+    private let TCP_PORTS = [47231, 47233, 47234, 47235, 47236, 47237]
+    private let UDP_PORT: UInt16 = 47232
+    private let SCAN_SEC: Double = 16
+    private let RECV_TIMEOUT: Double = 30
+
+    private final class Peer {
+        let conn: NWConnection
+        var last = Date()
+        var buf = Data()
+        init(_ c: NWConnection) { conn = c }
+    }
+
+    private var listener: NWListener?
+    private var tcpPort = 0
+    private var hostName = "玩家"
+    private var kinds: Set<String> = []
+    private var peers: [Int: Peer] = [:]
+    private var seq = 0
+    private var beacon: DispatchSourceTimer?
+    private var sweeper: DispatchSourceTimer?
+    private var ipCache: (Date, [String]) = (.distantPast, [])
+
+    private var scanSock: Int32 = -1
+    private var seenAddr: [String: Int] = [:]
+
+    private var cconn: NWConnection?
+    private var cAlive = false
+    private var cToken = UUID()
+    private var cTimeout: DispatchWorkItem?
+
+    // MARK: 事件回 JS
+
+    func emit(_ obj: [String: Any]) {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: d, encoding: .utf8) else { return }
+        let js = "window.__pkNet&&window.__pkNet(\(s));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func infoJSON() -> String {
+        let d: [String: Any] = [
+            "ips": localIPs(),
+            "bt": false,
+            "btOn": false,
+            "btPerm": false,
+            "lanPerm": true,
+            "web": 0
+        ]
+        guard let j = try? JSONSerialization.data(withJSONObject: d),
+              let s = String(data: j, encoding: .utf8) else { return "{}" }
+        return s
+    }
+
+    // MARK: 网卡
+
+    private func localIPs() -> [String] {
+        if Date().timeIntervalSince(ipCache.0) < 3 { return ipCache.1 }
+        var out: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            var ptr: UnsafeMutablePointer<ifaddrs>? = first
+            while let cur = ptr {
+                let f = cur.pointee
+                if let a = f.ifa_addr, a.pointee.sa_family == UInt8(AF_INET) {
+                    let nm = String(cString: f.ifa_name)
+                    if !(nm == "lo0" || nm.hasPrefix("utun") || nm.hasPrefix("ipsec")) {
+                        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(a, socklen_t(a.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let ip = String(cString: host)
+                            if !ip.isEmpty, ip != "0.0.0.0", !out.contains(ip) { out.append(ip) }
+                        }
+                    }
+                }
+                ptr = f.ifa_next
+            }
+            freeifaddrs(ifaddr)
+        }
+        ipCache = (Date(), out)
+        return out
+    }
+
+    private func broadcastAddrs() -> [String] {
+        var out: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            var ptr: UnsafeMutablePointer<ifaddrs>? = first
+            while let cur = ptr {
+                let f = cur.pointee
+                if let a = f.ifa_addr, let m = f.ifa_netmask, a.pointee.sa_family == UInt8(AF_INET) {
+                    let nm = String(cString: f.ifa_name)
+                    if !(nm == "lo0" || nm.hasPrefix("utun") || nm.hasPrefix("ipsec")) {
+                        var ip = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                        var mask = m.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                        ip = UInt32(bigEndian: ip); mask = UInt32(bigEndian: mask)
+                        let bc = (ip & mask) | (~mask & 0xFFFF_FFFF)
+                        let s = "\( (bc >> 24) & 0xFF ).\( (bc >> 16) & 0xFF ).\( (bc >> 8) & 0xFF ).\( bc & 0xFF )"
+                        if !out.contains(s) { out.append(s) }
+                    }
+                }
+                ptr = f.ifa_next
+            }
+            freeifaddrs(ifaddr)
+        }
+        return out
+    }
+
+    // MARK: 房主
+
+    func hostStart(kind: String, name: String) {
+        q.async {
+            if self.listener != nil {
+                self.kinds.insert(kind)
+                if !name.isEmpty { self.hostName = name }
+                self.emit(["t": "host_ready", "kind": kind, "ips": self.localIPs(), "web": 0, "name": self.hostName])
+                return
+            }
+            self.hostName = name.isEmpty ? "玩家" : name
+            self.tryListen(index: 0, kind: kind)
+        }
+    }
+
+    private func tryListen(index: Int, kind: String) {
+        guard index < TCP_PORTS.count else {
+            emit(["t": "error", "msg": "端口都被占用了，开不了房间"])
+            return
+        }
+        guard let p = NWEndpoint.Port(rawValue: UInt16(TCP_PORTS[index])) else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = true
+        do {
+            let l = try NWListener(using: params, on: p)
+            l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+            l.stateUpdateHandler = { [weak self] st in
+                guard let self = self else { return }
+                switch st {
+                case .ready:
+                    self.tcpPort = self.TCP_PORTS[index]
+                    self.kinds.insert(kind)
+                    self.startBeacon()
+                    self.startSweep()
+                    self.emit(["t": "host_ready", "kind": kind, "ips": self.localIPs(), "web": 0, "name": self.hostName])
+                case .failed:
+                    if self.tcpPort == 0 {
+                        self.listener = nil
+                        self.tryListen(index: index + 1, kind: kind)
+                    } else {
+                        self.hostStop()
+                        self.emit(["t": "host_closed", "kind": kind])
+                    }
+                default:
+                    break
+                }
+            }
+            listener = l
+            l.start(queue: q)
+        } catch {
+            tryListen(index: index + 1, kind: kind)
+        }
+    }
+
+    private func accept(_ conn: NWConnection) {
+        seq += 1
+        let id = seq
+        let peer = Peer(conn)
+        peers[id] = peer
+        conn.stateUpdateHandler = { [weak self] st in
+            guard let self = self else { return }
+            switch st {
+            case .ready:
+                self.emit(["t": "join", "id": id])
+            case .failed, .cancelled:
+                self.dropPeer(id, why: "连接断开")
+            default:
+                break
+            }
+        }
+        conn.start(queue: q)
+        pumpHost(id)
+    }
+
+    private func pumpHost(_ id: Int) {
+        guard let peer = peers[id] else { return }
+        peer.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isDone, err in
+            guard let self = self, let peer = self.peers[id] else { return }
+            peer.last = Date()
+            if let d = data, !d.isEmpty {
+                peer.buf.append(d)
+                let nl = Data([0x0A])
+                while let r = peer.buf.range(of: nl) {
+                    let chunk = peer.buf.subdata(in: peer.buf.startIndex..<r.lowerBound)
+                    peer.buf.removeSubrange(peer.buf.startIndex...r.lowerBound)
+                    var line = String(data: chunk, encoding: .utf8) ?? ""
+                    if line.hasSuffix("\r") { line.removeLast() }
+                    if line.isEmpty || line == "\u{01}" { continue }
+                    self.emit(["t": "msg", "id": id, "data": line])
+                }
+                if peer.buf.count > 8 * 1024 * 1024 { peer.buf = Data() }
+            }
+            if isDone || err != nil {
+                self.dropPeer(id, why: "连接断开")
+                return
+            }
+            self.pumpHost(id)
+        }
+    }
+
+    private func dropPeer(_ id: Int, why: String) {
+        guard let p = peers.removeValue(forKey: id) else { return }
+        p.conn.cancel()
+        emit(["t": "leave", "id": id, "why": why])
+    }
+
+    func hostSend(cid: String, msg: String) {
+        q.async {
+            guard let id = Int(cid), let p = self.peers[id] else { return }
+            let data = Data((msg + "\n").utf8)
+            p.conn.send(content: data, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func hostKick(cid: String) {
+        q.async {
+            guard let id = Int(cid), let p = self.peers.removeValue(forKey: id) else { return }
+            p.conn.send(content: Data("{\"t\":\"kick\"}\n".utf8), completion: .contentProcessed { _ in })
+            self.q.asyncAfter(deadline: .now() + 0.2) { p.conn.cancel() }
+        }
+    }
+
+    func hostClose(kind: String) {
+        q.async {
+            self.kinds.remove(kind)
+            self.emit(["t": "host_closed", "kind": kind])
+            if self.kinds.isEmpty { self.stopHost() }
+        }
+    }
+
+    func hostStop() {
+        q.async { self.stopHost() }
+    }
+
+    private func stopHost() {
+        beacon?.cancel(); beacon = nil
+        sweeper?.cancel(); sweeper = nil
+        listener?.cancel(); listener = nil
+        tcpPort = 0
+        kinds.removeAll()
+        let ids = Array(peers.keys)
+        for id in ids { dropPeer(id, why: "房主关闭了房间") }
+    }
+
+    private func startSweep() {
+        guard sweeper == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 5, repeating: 5)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let dead = self.peers.filter { now.timeIntervalSince($0.value.last) > self.RECV_TIMEOUT }.map { $0.key }
+            for id in dead { self.dropPeer(id, why: "长时间没有响应") }
+        }
+        sweeper = t
+        t.resume()
+    }
+
+    // MARK: 广播
+
+    private func startBeacon() {
+        guard beacon == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now(), repeating: 1.0)
+        t.setEventHandler { [weak self] in self?.sendBeacon() }
+        beacon = t
+        t.resume()
+    }
+
+    private func sendBeacon() {
+        let sock = socket(AF_INET, SOCK_DGRAM, 0)
+        guard sock >= 0 else { return }
+        defer { close(sock) }
+        var on: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
+        var name = hostName.replacingOccurrences(of: "|", with: " ")
+        name = name.replacingOccurrences(of: "\n", with: " ")
+        if name.isEmpty { name = "玩家" }
+        let text = "PKHOLDEM1|\(name)|\(tcpPort)"
+        guard let data = text.data(using: .utf8) else { return }
+        var targets = ["255.255.255.255"]
+        for b in broadcastAddrs() where !targets.contains(b) { targets.append(b) }
+        for ip in targets {
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UDP_PORT.bigEndian
+            inet_pton(AF_INET, ip, &addr.sin_addr)
+            _ = withUnsafePointer(to: &addr) { p -> Int in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                    data.withUnsafeBytes { buf -> Int in
+                        Int(sendto(sock, buf.baseAddress, data.count, 0, sp, socklen_t(MemoryLayout<sockaddr_in>.size)))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: 搜索
+
+    func discover(kind: String) {
+        if kind == "bt" {
+            emit(["t": "error", "msg": "iOS 版暂不支持蓝牙联机，请用「热点 / WiFi」"])
+            emit(["t": "discover_end", "kind": "bt"])
+            return
+        }
+        q.async {
+            if self.scanSock >= 0 { close(self.scanSock); self.scanSock = -1 }
+            let sock = socket(AF_INET, SOCK_DGRAM, 0)
+            guard sock >= 0 else {
+                self.emit(["t": "discover_end", "kind": kind])
+                return
+            }
+            var on: Int32 = 1
+            setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &on, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = self.UDP_PORT.bigEndian
+            addr.sin_addr.s_addr = inet_addr("0.0.0.0")
+            let br = withUnsafePointer(to: &addr) { p -> Int32 in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                    bind(sock, sp, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if br != 0 {
+                close(sock)
+                self.emit(["t": "error", "msg": "搜索端口被占用，先关掉再试一次"])
+                self.emit(["t": "discover_end", "kind": kind])
+                return
+            }
+            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            self.lk.lock(); self.scanSock = sock; self.seenAddr = [:]; self.lk.unlock()
+            let deadline = Date().addingTimeInterval(self.SCAN_SEC)
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while Date() < deadline {
+                    self.lk.lock(); let cur = self.scanSock; self.lk.unlock()
+                    if cur != sock { break }
+                    var from = sockaddr_in()
+                    var flen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let n = withUnsafeMutablePointer(to: &from) { p -> Int in
+                        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                            Int(recvfrom(sock, &buf, buf.count, 0, sp, &flen))
+                        }
+                    }
+                    if n <= 0 { continue }
+                    guard let text = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
+                    let parts = text.components(separatedBy: "|")
+                    guard parts.count >= 1, parts[0] == "PKHOLDEM1" else { continue }
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    var a = from.sin_addr
+                    inet_ntop(AF_INET, &a, &host, socklen_t(NI_MAXHOST))
+                    let ip = String(cString: host)
+                    if ip.isEmpty || ip == "127.0.0.1" { continue }
+                    let name = parts.count > 1 ? parts[1] : ip
+                    let port = parts.count > 2 ? (Int(parts[2]) ?? 0) : 0
+                    self.lk.lock()
+                    let last = self.seenAddr[ip] ?? 0
+                    let now = Int(Date().timeIntervalSince1970)
+                    if now - last < 1 { self.lk.unlock(); continue }
+                    self.seenAddr[ip] = now
+                    self.lk.unlock()
+                    let addrText = (port != 0 && port != 47231) ? "\(ip):\(port)" : ip
+                    self.emit(["t": "found", "kind": kind, "addr": addrText, "name": name, "paired": false])
+                }
+                self.lk.lock()
+                if self.scanSock == sock { self.scanSock = -1; close(sock) }
+                self.lk.unlock()
+                self.emit(["t": "discover_end", "kind": kind])
+            }
+        }
+    }
+
+    // MARK: 客人
+
+    func connect(kind: String, addr: String) {
+        q.async {
+            self.closeClient(quiet: true)
+            var host = addr.trimmingCharacters(in: .whitespaces)
+            host = host.replacingOccurrences(of: "http://", with: "")
+            host = host.replacingOccurrences(of: "https://", with: "")
+            if host.hasSuffix("/") { host.removeLast() }
+            var port = 0
+            if let i = host.firstIndex(of: ":") {
+                port = Int(host[host.index(after: i)...]) ?? 0
+                host = String(host[host.startIndex..<i])
+            }
+            if port == 0 { port = 47231 }
+            if host.isEmpty || UInt16(port) == nil {
+                self.emit(["t": "connect_fail", "msg": "地址不对：\(addr)"])
+                return
+            }
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            guard let p = NWEndpoint.Port(rawValue: UInt16(port)) else { return }
+            let c = NWConnection(host: NWEndpoint.Host(host), port: p, using: params)
+            self.cconn = c
+            let token = UUID()
+            self.cToken = token
+            self.cAlive = false
+            let to = DispatchWorkItem { [weak self] in
+                guard let self = self, self.cToken == token, !self.cAlive else { return }
+                c.cancel()
+                self.cconn = nil
+                self.emit(["t": "connect_fail", "msg": "连接超时：\(host):\(port)"])
+            }
+            self.cTimeout = to
+            self.q.asyncAfter(deadline: .now() + 6, execute: to)
+            c.stateUpdateHandler = { [weak self] st in
+                guard let self = self, self.cToken == token else { return }
+                switch st {
+                case .ready:
+                    self.cAlive = true
+                    self.cTimeout?.cancel()
+                    self.emit(["t": "connected"])
+                    self.pumpClient(c)
+                case .failed:
+                    self.cTimeout?.cancel()
+                    if self.cAlive {
+                        self.cAlive = false
+                        self.cconn = nil
+                        self.emit(["t": "disconnected", "why": "连接断开"])
+                    } else {
+                        self.cconn = nil
+                        self.emit(["t": "connect_fail", "msg": "连不上 \(host)：确认对方开着房间，而且两台设备在同一个 WiFi / 热点"])
+                    }
+                case .cancelled:
+                    if self.cAlive {
+                        self.cAlive = false
+                        self.emit(["t": "disconnected", "why": "连接断开"])
+                    }
+                default:
+                    break
+                }
+            }
+            c.start(queue: self.q)
+        }
+    }
+
+    private func pumpClient(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isDone, err in
+            guard let self = self else { return }
+            if let d = data, !d.isEmpty {
+                var buf = d
+                let nl = Data([0x0A])
+                while let r = buf.range(of: nl) {
+                    let chunk = buf.subdata(in: buf.startIndex..<r.lowerBound)
+                    buf.removeSubrange(buf.startIndex...r.lowerBound)
+                    var line = String(data: chunk, encoding: .utf8) ?? ""
+                    if line.hasSuffix("\r") { line.removeLast() }
+                    if line.isEmpty || line == "\u{01}" { continue }
+                    self.emit(["t": "cmsg", "data": line])
+                }
+            }
+            if isDone || err != nil {
+                if self.cAlive {
+                    self.cAlive = false
+                    self.cconn = nil
+                    self.emit(["t": "disconnected", "why": "与房主的连接断开了"])
+                }
+                return
+            }
+            self.pumpClient(c)
+        }
+    }
+
+    func clientSend(_ msg: String) {
+        q.async {
+            guard let c = self.cconn, self.cAlive else { return }
+            c.send(content: Data((msg + "\n").utf8), completion: .contentProcessed { _ in })
+        }
+    }
+
+    func clientBye(_ msg: String) {
+        q.async {
+            guard let c = self.cconn else { return }
+            let bye = msg.isEmpty ? "{\"t\":\"bye\"}" : msg
+            c.send(content: Data((bye + "\n").utf8), completion: .contentProcessed { _ in })
+            self.q.asyncAfter(deadline: .now() + 0.15) { c.cancel() }
+            self.cconn = nil
+            self.cAlive = false
+        }
+    }
+
+    func clientClose() {
+        q.async { self.closeClient(quiet: true) }
+    }
+
+    private func closeClient(quiet: Bool) {
+        cTimeout?.cancel()
+        cToken = UUID()          // 让旧的 stateUpdateHandler 失效
+        if let c = cconn {
+            c.stateUpdateHandler = nil
+            c.cancel()
+        }
+        let was = cAlive
+        cconn = nil
+        cAlive = false
+        if was && !quiet { emit(["t": "disconnected", "why": "已离开房间"]) }
     }
 }
