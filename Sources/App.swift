@@ -156,8 +156,10 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let mask: UIInterfaceOrientationMask = (n == 1) ? .landscape : .allButUpsideDown
         PKOrientation.mask = mask
 
-        // 1) 窗口级掩码
-        setNeedsUpdateOfSupportedInterfaceOrientations()
+        // 1) 窗口级掩码（iOS16+ 才有主动刷新接口）
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
         // 2) iOS16+ 主动请求几何更新（scene 存在时）
         if #available(iOS 16.0, *) {
             if let scene = activeScene() {
