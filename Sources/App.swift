@@ -33,6 +33,10 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let server = PKServer()
     private let bridge = PKBridge()
 
+    /// 当前允许的方向（对应安卓 setRequestedOrientation）
+    /// 1 = 锁横屏（SCREEN_ORIENTATION_SENSOR_LANDSCAPE），0 = 跟随传感器（SCREEN_ORIENTATION_SENSOR）
+    private var orientMask: UIInterfaceOrientationMask = .landscape
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
@@ -59,6 +63,9 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         webView.backgroundColor = .black
         webView.scrollView.bounces = false
         webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.contentInset = .zero
+        webView.scrollView.scrollIndicatorInsets = .zero
         if #available(iOS 16.4, *) { webView.isInspectable = true }
         view.addSubview(webView)
 
@@ -88,7 +95,61 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     override var prefersStatusBarHidden: Bool { true }
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { orientMask }
+    override var shouldAutorotate: Bool { true }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if webView != nil { webView.frame = view.bounds }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 启动时按当前掩码把界面转正（默认横屏），防止先以竖屏视口渲染
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: orientMask)) { _ in }
+        } else {
+            UIDevice.current.setValue(UIInterfaceOrientation.landscapeRight.rawValue, forKey: "orientation")
+            UINavigationController.attemptRotationToDeviceOrientation()
+        }
+    }
+
+    /// 对应安卓 AndroidApp.setOrientation(n)：1 = 锁横屏，0 = 跟随传感器
+    func setOrientation(_ n: Int) {
+        let mask: UIInterfaceOrientationMask = (n == 1) ? .landscape : .allButUpsideDown
+        orientMask = mask
+
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            if let scene = view.window?.windowScene {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
+                    print("[orient] geometry error:", err)
+                }
+                // 部分系统要连窗口根控制器一起刷新
+                if let root = scene.windows.first?.rootViewController {
+                    root.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+            }
+        } else {
+            let raw = (mask == .landscape) ? UIInterfaceOrientation.landscapeRight.rawValue
+                                           : UIInterfaceOrientation.portrait.rawValue
+            UIDevice.current.setValue(raw, forKey: "orientation")
+            UINavigationController.attemptRotationToDeviceOrientation()
+        }
+
+        // 等转屏动画结束再把新尺寸推给网页，避免游戏按旧视口排版
+        for t in [0.25, 0.5, 0.9] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) {
+                self.webView.frame = self.view.bounds
+                self.webView.evaluateJavaScript(
+                    "window.dispatchEvent(new Event('resize'));" +
+                    "window.dispatchEvent(new Event('orientationchange'));",
+                    completionHandler: nil)
+            }
+        }
+    }
 
     // MARK: 页面回调
 
@@ -414,14 +475,7 @@ final class PKBridge {
             result = NSNull()
         case "setOrient":
             let n = i(0)
-            DispatchQueue.main.async {
-                let mask: UIInterfaceOrientationMask = n == 0 ? .portrait : .landscape
-                UIDevice.current.setValue(n == 0 ? UIInterfaceOrientation.portrait.rawValue
-                                                 : UIInterfaceOrientation.landscapeRight.rawValue,
-                                          forKey: "orientation")
-                UINavigationController.attemptRotationToDeviceOrientation()
-                _ = mask
-            }
+            DispatchQueue.main.async { self.host?.setOrientation(n) }
             result = NSNull()
         case "cutout":
             result = "0,0,0,0"
