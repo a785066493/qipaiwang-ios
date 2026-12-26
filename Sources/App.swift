@@ -14,7 +14,9 @@ let kPort: UInt16 = 47233
 /// 全局方向锁：UIApplicationDelegate 的 window 级回调最可靠，
 /// 控制器里的 supportedInterfaceOrientations 在部分系统上会被忽略
 enum PKOrientation {
-    static var mask: UIInterfaceOrientationMask = .landscape
+    /// 记住上次用户选的方向（1 = 竖屏，0 = 横屏），启动时直接用，避免先横再转的错闪
+    static var portrait: Bool = (UserDefaults.standard.object(forKey: "pk_orient") as? Int) == 1
+    static var mask: UIInterfaceOrientationMask { portrait ? .portrait : .landscape }
 }
 
 @main
@@ -51,9 +53,9 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let server = PKServer()
     private let bridge = PKBridge()
 
-    /// 页面加载完后是否已经因转屏重载过一次（只重载一次，避免死循环）
-    private var didReloadForRotation = false
     private var pageReady = false
+    /// 转屏请求序号：连续点按只认最后一次，旧的重试自动作废
+    private var orientGen = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -131,10 +133,12 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }, completion: { _ in
             self.webView.frame = self.view.bounds
             self.pushViewportToPage()
-            // 启动时是先按竖屏视口渲染的，转过来后让页面按横屏重新算一遍布局
-            if !self.didReloadForRotation && self.pageReady {
-                self.didReloadForRotation = true
-                self.webView.evaluateJavaScript("location.reload();", completionHandler: nil)
+            // 转屏后页面要按新尺寸重排（不知道准确的落定时刻，错开多推几次）
+            for t in [0.1, 0.3, 0.6] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) {
+                    self.webView.frame = self.view.bounds
+                    self.pushViewportToPage()
+                }
             }
         })
     }
@@ -152,35 +156,50 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    /// 对应安卓 AndroidApp.setOrientation(n)：1 = 锁横屏，0 = 跟随传感器
+    /// 对应安卓 AndroidApp.setOrientation(n)：**n == 1 是竖屏，n == 0 是横屏**（游戏里就是这么传的）
     func setOrientation(_ n: Int) {
-        let mask: UIInterfaceOrientationMask = (n == 1) ? .landscape : .allButUpsideDown
-        PKOrientation.mask = mask
+        let portrait = (n == 1)
+        PKOrientation.portrait = portrait
+        UserDefaults.standard.set(portrait ? 1 : 0, forKey: "pk_orient")
+        orientGen += 1
+        applyOrientation(portrait: portrait, gen: orientGen, attempt: 0)
 
-        // 1) 窗口级掩码（iOS16+ 才有主动刷新接口）
-        if #available(iOS 16.0, *) {
-            setNeedsUpdateOfSupportedInterfaceOrientations()
-        }
-        // 2) iOS16+ 主动请求几何更新（scene 存在时）
-        if #available(iOS 16.0, *) {
-            if let scene = activeScene() {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
-                    print("[orient] geometry error:", err)
-                }
-            }
-        }
-        // 3) 老办法兜底：强制再算一次旋转
-        UIDevice.current.setValue(
-            (mask == .landscape) ? UIInterfaceOrientation.landscapeRight.rawValue
-                                 : UIInterfaceOrientation.portrait.rawValue,
-            forKey: "orientation")
-        UIViewController.attemptRotationToDeviceOrientation()
-
-        // 4) 转屏动画结束后把新视口推给网页
-        for t in [0.25, 0.5, 0.9] {
+        // 转屏结束后把新视口推给网页（多点几次，部分机型转屏回调来得晚）
+        for t in [0.15, 0.4, 0.8, 1.2] {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) {
                 self.webView.frame = self.view.bounds
                 self.pushViewportToPage()
+            }
+        }
+    }
+
+    /// 一次性把方向拧过去：窗口级掩码 + 几何更新请求；系统偶尔会忽略第一次请求，所以失败就错开重试
+    private func applyOrientation(portrait: Bool, gen: Int, attempt: Int) {
+        guard gen == orientGen else { return }
+        PKOrientation.portrait = portrait
+
+        if #available(iOS 16.0, *) { setNeedsUpdateOfSupportedInterfaceOrientations() }
+        UIViewController.attemptRotationToDeviceOrientation()
+
+        guard #available(iOS 16.0, *) else { return }
+        guard let scene = activeScene() else { return }
+        // 请求一个“具体方向”比请求掩码更管用；横屏时保留当前那一侧，避免莫名翻转 180°
+        var target: UIInterfaceOrientationMask = .portrait
+        if !portrait {
+            let cur = scene.interfaceOrientation
+            target = (cur == .landscapeLeft) ? .landscapeLeft : .landscapeRight
+        }
+        if portrait && scene.interfaceOrientation == .portrait { return }
+        if !portrait && scene.interfaceOrientation.isLandscape { return }
+
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { [weak self] err in
+            guard let self = self, gen == self.orientGen else { return }
+            if attempt < 4 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    self.applyOrientation(portrait: portrait, gen: gen, attempt: attempt + 1)
+                }
+            } else {
+                print("[orient] 转屏失败:", err)
             }
         }
     }
