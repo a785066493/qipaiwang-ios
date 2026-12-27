@@ -75,6 +75,20 @@ final class PKBle: NSObject {
         if pm == nil { pm = CBPeripheralManager(delegate: self, queue: nil) }
     }
 
+    /// 等蓝牙就绪（首次创建管理器时状态是 unknown，要等系统回调 poweredOn）
+    func whenOn(timeout: Double, done: @escaping (Bool) -> Void) {
+        boot()
+        if isOn { done(true); return }
+        if !Thread.isMainThread { DispatchQueue.main.async { self.whenOn(timeout: timeout, done: done) }; return }
+        let start = Date()
+        func poll() {
+            if self.isOn { done(true); return }
+            if Date().timeIntervalSince(start) > timeout { done(false); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { poll() }
+        }
+        poll()
+    }
+
     // MARK: 房主（外设）
 
     func startAdvertise(name: String) {

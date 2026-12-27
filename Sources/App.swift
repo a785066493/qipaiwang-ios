@@ -635,17 +635,27 @@ final class PKBridge {
             result = NSNull()
         case "netBtEnable":
             PKNet.shared.setupBle()
-            PKBle.shared.boot()
-            PKNet.shared.emit(["t": "bt_on", "ok": PKBle.shared.isOn])
-            if !PKBle.shared.isOn, PKBle.shared.stateText == "denied" {
-                PKNet.shared.emit(["t": "error", "msg": "没有蓝牙权限：到 设置 → 隐私与安全性 → 蓝牙 里打开"])
+            PKBle.shared.whenOn(timeout: 3.0) { on in
+                PKNet.shared.emit(["t": "bt_on", "ok": on])
+                if !on {
+                    let st = PKBle.shared.stateText
+                    if st == "denied" {
+                        PKNet.shared.emit(["t": "error", "msg": "没有蓝牙权限：到 设置 → 隐私与安全性 → 蓝牙 里打开"])
+                    } else if st == "off" {
+                        PKNet.shared.emit(["t": "error", "msg": "蓝牙没打开：到控制中心把蓝牙开起来"])
+                    } else {
+                        PKNet.shared.emit(["t": "error", "msg": "蓝牙没有就绪，稍后再试一次"])
+                    }
+                }
             }
             result = NSNull()
         case "netBtVis":
             PKNet.shared.setupBle()
             let sec = i(0) > 0 ? i(0) : 300
-            PKBle.shared.startAdvertise(name: "")
-            PKNet.shared.emit(["t": "bt_visible", "ok": PKBle.shared.isOn, "sec": sec])
+            PKBle.shared.whenOn(timeout: 3.0) { on in
+                if on { PKBle.shared.startAdvertise(name: "") }
+                PKNet.shared.emit(["t": "bt_visible", "ok": on, "sec": on ? sec : 0])
+            }
             result = NSNull()
         case "netHostStart":
             PKNet.shared.hostStart(kind: s(0), name: s(1))
