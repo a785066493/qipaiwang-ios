@@ -129,7 +129,7 @@ final class PKBle: NSObject {
         guard let key = subs.first(where: { $0.value.id == id })?.key,
               let central = centrals[key] else { return }
         var data = Data((line + "\n").utf8)
-        let cap = max(20, pm.maximumUpdateValueLength)
+        let cap = 180
         while !data.isEmpty {
             let n = min(data.count, cap)
             let chunk = Data(data.prefix(n))
@@ -257,7 +257,7 @@ final class PKBle: NSObject {
     }
 
     func clientBye(_ line: String) {
-        clientSend(line)
+        clientSend(line: line)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             self?.clientClose(quiet: true)
         }

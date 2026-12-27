@@ -1357,7 +1357,7 @@ final class PKNet {
 
     func clientSend(_ msg: String) {
         if cKind == "bt" {
-            PKBle.shared.clientSend(msg)
+            PKBle.shared.clientSend(line: msg)
             return
         }
         q.async {
