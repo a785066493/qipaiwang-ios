@@ -629,15 +629,23 @@ final class PKBridge {
             DispatchQueue.main.async { [weak self] in self?.webView?.evaluateJavaScript(js, completionHandler: nil) }
             result = NSNull()
         case "netBtPerm":
-            PKNet.shared.emit(["t": "perm", "ok": false])
-            PKNet.shared.emit(["t": "error", "msg": "iOS 版暂不支持蓝牙联机，请用「热点 / WiFi」"])
+            PKNet.shared.setupBle()
+            PKBle.shared.boot()
+            PKNet.shared.emit(["t": "perm", "ok": true])
             result = NSNull()
         case "netBtEnable":
-            PKNet.shared.emit(["t": "bt_on", "ok": false])
+            PKNet.shared.setupBle()
+            PKBle.shared.boot()
+            PKNet.shared.emit(["t": "bt_on", "ok": PKBle.shared.isOn])
+            if !PKBle.shared.isOn, PKBle.shared.stateText == "denied" {
+                PKNet.shared.emit(["t": "error", "msg": "没有蓝牙权限：到 设置 → 隐私与安全性 → 蓝牙 里打开"])
+            }
             result = NSNull()
         case "netBtVis":
-            PKNet.shared.emit(["t": "error", "msg": "iOS 版暂不支持蓝牙联机，请用「热点 / WiFi」"])
-            PKNet.shared.emit(["t": "bt_visible", "ok": false, "sec": 0])
+            PKNet.shared.setupBle()
+            let sec = i(0) > 0 ? i(0) : 300
+            PKBle.shared.startAdvertise(name: "")
+            PKNet.shared.emit(["t": "bt_visible", "ok": PKBle.shared.isOn, "sec": sec])
             result = NSNull()
         case "netHostStart":
             PKNet.shared.hostStart(kind: s(0), name: s(1))
@@ -835,6 +843,36 @@ final class PKNet {
     private var cAlive = false
     private var cToken = UUID()
     private var cTimeout: DispatchWorkItem?
+    private var cKind = "lan"
+    private var bleWired = false
+
+    // MARK: 蓝牙通道接线（BLE 事件 → JS）
+
+    func setupBle() {
+        if bleWired { return }
+        bleWired = true
+        let b = PKBle.shared
+        b.onHostJoin = { [weak self] id in self?.emit(["t": "join", "id": id]) }
+        b.onHostLine = { [weak self] id, line in self?.emit(["t": "msg", "id": id, "data": line]) }
+        b.onHostLeave = { [weak self] id, why in self?.emit(["t": "leave", "id": id, "why": why]) }
+        b.onFound = { [weak self] addr, name in
+            self?.emit(["t": "found", "kind": "bt", "addr": addr, "name": name, "paired": true])
+        }
+        b.onScanEnd = { [weak self] in self?.emit(["t": "discover_end", "kind": "bt"]) }
+        b.onConnected = { [weak self] in
+            guard let self = self else { return }
+            self.cKind = "bt"
+            self.cAlive = true
+            self.emit(["t": "connected"])
+        }
+        b.onConnectFail = { [weak self] msg in self?.emit(["t": "connect_fail", "msg": msg]) }
+        b.onClientLine = { [weak self] line in self?.emit(["t": "cmsg", "data": line]) }
+        b.onClientLost = { [weak self] why in
+            guard let self = self else { return }
+            self.cAlive = false
+            self.emit(["t": "disconnected", "why": why])
+        }
+    }
 
     // MARK: 事件回 JS
 
@@ -848,11 +886,12 @@ final class PKNet {
     }
 
     func infoJSON() -> String {
+        setupBle()
         let d: [String: Any] = [
             "ips": localIPs(),
-            "bt": false,
-            "btOn": false,
-            "btPerm": false,
+            "bt": true,
+            "btOn": PKBle.shared.isOn,
+            "btPerm": true,
             "lanPerm": true,
             "web": 0
         ]
@@ -917,6 +956,17 @@ final class PKNet {
     // MARK: 房主
 
     func hostStart(kind: String, name: String) {
+        setupBle()
+        if kind == "bt" {
+            q.async {
+                self.kinds.insert("bt")
+                let n = name.isEmpty ? "玩家" : name
+                self.hostName = n
+                PKBle.shared.startAdvertise(name: n)
+                self.emit(["t": "host_ready", "kind": "bt", "ips": self.localIPs(), "web": 0, "name": n])
+            }
+            return
+        }
         q.async {
             if self.listener != nil {
                 self.kinds.insert(kind)
@@ -1022,6 +1072,11 @@ final class PKNet {
     }
 
     func hostSend(cid: String, msg: String) {
+        setupBle()
+        if let id = Int(cid), id >= 1000 {
+            PKBle.shared.hostSend(id: id, line: msg)
+            return
+        }
         q.async {
             guard let id = Int(cid), let p = self.peers[id] else { return }
             let data = Data((msg + "\n").utf8)
@@ -1030,6 +1085,11 @@ final class PKNet {
     }
 
     func hostKick(cid: String) {
+        setupBle()
+        if let id = Int(cid), id >= 1000 {
+            PKBle.shared.kick(id: id)
+            return
+        }
         q.async {
             guard let id = Int(cid), let p = self.peers.removeValue(forKey: id) else { return }
             p.conn.send(content: Data("{\"t\":\"kick\"}\n".utf8), completion: .contentProcessed { _ in })
@@ -1040,6 +1100,7 @@ final class PKNet {
     func hostClose(kind: String) {
         q.async {
             self.kinds.remove(kind)
+            if kind == "bt" { PKBle.shared.stopAdvertise() }
             self.emit(["t": "host_closed", "kind": kind])
             if self.kinds.isEmpty { self.stopHost() }
         }
@@ -1050,6 +1111,7 @@ final class PKNet {
     }
 
     private func stopHost() {
+        PKBle.shared.stopAdvertise()
         beacon?.cancel(); beacon = nil
         sweeper?.cancel(); sweeper = nil
         listener?.cancel(); listener = nil
@@ -1115,9 +1177,9 @@ final class PKNet {
     // MARK: 搜索
 
     func discover(kind: String) {
+        setupBle()
         if kind == "bt" {
-            emit(["t": "error", "msg": "iOS 版暂不支持蓝牙联机，请用「热点 / WiFi」"])
-            emit(["t": "discover_end", "kind": "bt"])
+            PKBle.shared.startScan(sec: 10)
             return
         }
         q.async {
@@ -1192,8 +1254,19 @@ final class PKNet {
     // MARK: 客人
 
     func connect(kind: String, addr: String) {
+        setupBle()
+        if kind == "bt" {
+            q.async {
+                self.closeClient(quiet: true)
+                self.cKind = "bt"
+                self.cAlive = false
+                PKBle.shared.connect(addr: addr.trimmingCharacters(in: .whitespaces))
+            }
+            return
+        }
         q.async {
             self.closeClient(quiet: true)
+            self.cKind = "lan"
             var host = addr.trimmingCharacters(in: .whitespaces)
             host = host.replacingOccurrences(of: "http://", with: "")
             host = host.replacingOccurrences(of: "https://", with: "")
@@ -1283,6 +1356,10 @@ final class PKNet {
     }
 
     func clientSend(_ msg: String) {
+        if cKind == "bt" {
+            PKBle.shared.clientSend(msg)
+            return
+        }
         q.async {
             guard let c = self.cconn, self.cAlive else { return }
             c.send(content: Data((msg + "\n").utf8), completion: .contentProcessed { _ in })
@@ -1290,6 +1367,12 @@ final class PKNet {
     }
 
     func clientBye(_ msg: String) {
+        if cKind == "bt" {
+            let bye = msg.isEmpty ? "{\"t\":\"bye\"}" : msg
+            PKBle.shared.clientBye(bye)
+            cAlive = false
+            return
+        }
         q.async {
             guard let c = self.cconn else { return }
             let bye = msg.isEmpty ? "{\"t\":\"bye\"}" : msg
@@ -1301,6 +1384,11 @@ final class PKNet {
     }
 
     func clientClose() {
+        if cKind == "bt" {
+            PKBle.shared.clientClose(quiet: true)
+            cAlive = false
+            return
+        }
         q.async { self.closeClient(quiet: true) }
     }
 
