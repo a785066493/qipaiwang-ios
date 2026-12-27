@@ -40,6 +40,8 @@ final class PKBle: NSObject {
     }
     private var subs: [UUID: Sub] = [:]
     private var centrals: [UUID: CBCentral] = [:]
+    // 房主发数据的待发队列：updateValue 返回 false（发送窗口满）时先攒着，等 peripheralManagerIsReady 再续传
+    private var txQ: [UUID: [Data]] = [:]
 
     private var cache: [UUID: CBPeripheral] = [:]
     private var scanTimer: Timer?
@@ -49,6 +51,9 @@ final class PKBle: NSObject {
     private var rx: CBCharacteristic?
     private var cliBuf = Data()
     private var cliReady = false
+    private var cliQ: [Data] = []
+    private var cliWriting = false
+    private var cliKey: UInt64 = 0
 
     var isOn: Bool {
         if let p = pm, p.state == .poweredOn { return true }
@@ -134,28 +139,64 @@ final class PKBle: NSObject {
         let ids = subs.values.map { $0.id }
         subs.removeAll()
         centrals.removeAll()
+        txQ.removeAll()
         for id in ids { onHostLeave?(id, "房主关闭了房间") }
     }
 
     func hostSend(id: Int, line: String) {
         if !Thread.isMainThread { DispatchQueue.main.async { self.hostSend(id: id, line: line) }; return }
-        guard let pm = pm, pm.state == .poweredOn, let t = tx else { return }
-        guard let key = subs.first(where: { $0.value.id == id })?.key,
-              let central = centrals[key] else { return }
-        var data = Data((line + "\n").utf8)
-        let cap = 180
-        while !data.isEmpty {
-            let n = min(data.count, cap)
-            let chunk = Data(data.prefix(n))
-            data.removeFirst(n)
-            if !pm.updateValue(chunk, for: t, onSubscribedCentrals: [central]) { break }
+        guard let key = subs.first(where: { $0.value.id == id })?.key else { return }
+        let data = Data((line + "\n").utf8)
+        let cap = txCap(key)
+        var off = 0
+        while off < data.count {
+            let end = min(off + cap, data.count)
+            txQ[key, default: []].append(data.subdata(in: off..<end))
+            off = end
         }
+        flush(key)
+    }
+
+    /// 这条链路一次能带的字节数（按协商出来的 MTU 走，别硬写 180 撑爆对方）
+    private func txCap(_ key: UUID) -> Int {
+        let most = centrals[key]?.maximumUpdateValueLength ?? 180
+        return max(20, min(180, most))
+    }
+
+    /// 把待发队列往这条链路上推，推不动就停下等 ready 回调，绝不丢数据
+    private func flush(_ key: UUID) {
+        guard let pm = pm, pm.state == .poweredOn, let t = tx, let central = centrals[key] else { return }
+        guard var q = txQ[key], !q.isEmpty else { return }
+        let cap = txCap(key)
+        var rounds = 0
+        while !q.isEmpty, rounds < 64 {
+            rounds += 1
+            var chunk = q[0]
+            if chunk.count > cap {
+                // MTU 变小了：这条切一段出去，剩下的留在队头
+                q[0] = chunk.subdata(in: cap..<chunk.count)
+                chunk = chunk.subdata(in: 0..<cap)
+            } else {
+                q.removeFirst()
+            }
+            if !pm.updateValue(chunk, for: t, onSubscribedCentrals: [central]) {
+                // 发送窗口满了：这块放回队头，等 peripheralManagerIsReady 再续
+                q.insert(chunk, at: 0)
+                break
+            }
+        }
+        txQ[key] = q
+    }
+
+    private func flushAll() {
+        for k in txQ.keys { flush(k) }
     }
 
     func kick(id: Int) {
         if !Thread.isMainThread { DispatchQueue.main.async { self.kick(id: id) }; return }
         guard let key = subs.first(where: { $0.value.id == id })?.key else { return }
         hostSend(id: id, line: "{\"t\":\"kick\"}")
+        txQ.removeValue(forKey: key)
         subs.removeValue(forKey: key)
         centrals.removeValue(forKey: key)
         onHostLeave?(id, "被房主请出房间")
@@ -249,19 +290,40 @@ final class PKBle: NSObject {
 
     func clientSend(line: String) {
         if !Thread.isMainThread { DispatchQueue.main.async { self.clientSend(line: line) }; return }
-        guard let p = target, let ch = rx, p.state == .connected else { return }
-        var data = Data((line + "\n").utf8)
-        let cap = max(20, p.maximumWriteValueLength(for: .withoutResponse))
-        while !data.isEmpty {
-            let n = min(data.count, cap)
-            let chunk = Data(data.prefix(n))
-            data.removeFirst(n)
-            p.writeValue(chunk, for: ch, type: .withoutResponse)
+        guard let p = target, rx != nil, p.state == .connected else { return }
+        let data = Data((line + "\n").utf8)
+        let cap = max(20, p.maximumWriteValueLength(for: .withResponse))
+        var off = 0
+        while off < data.count {
+            let end = min(off + cap, data.count)
+            cliQ.append(data.subdata(in: off..<end))
+            off = end
+        }
+        pumpClient()
+    }
+
+    /// 一条一条带应答地写：iOS 的 withoutResponse 写快了会被系统直接丢掉（发长语音就断），
+    /// 所以统一按「带应答 + 等回调」串行发，丢一块就重发一块
+    private func pumpClient() {
+        guard !cliWriting, let p = target, let ch = rx, p.state == .connected else { return }
+        guard !cliQ.isEmpty else { return }
+        cliWriting = true
+        let chunk = cliQ[0]
+        p.writeValue(chunk, for: ch, type: .withResponse)
+        cliKey = cliKey &+ 1
+        let me = cliKey
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, self.cliWriting, self.cliKey == me else { return }
+            self.cliWriting = false
+            self.pumpClient()          // 兜底：对方没回写应答，也继续往下发，别把队列卡死
         }
     }
 
     func clientClose(quiet: Bool) {
         if !Thread.isMainThread { DispatchQueue.main.async { self.clientClose(quiet: quiet) }; return }
+        cliQ.removeAll()
+        cliWriting = false
+        cliKey = cliKey &+ 1
         if let p = target { cm?.cancelPeripheralConnection(p) }
         target = nil
         rx = nil
@@ -330,12 +392,15 @@ extension PKBle: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard characteristic.uuid == PK_BLE_TX else { return }
         if let s = subs.removeValue(forKey: central.identifier) {
+            txQ.removeValue(forKey: central.identifier)
             centrals.removeValue(forKey: central.identifier)
             onHostLeave?(s.id, "连接断开")
         }
     }
 
-    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {}
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        flushAll()
+    }
 }
 
 // MARK: - 中心端回调
@@ -373,6 +438,9 @@ extension PKBle: CBCentralManagerDelegate {
         target = nil
         rx = nil
         cliReady = false
+        cliQ.removeAll()
+        cliWriting = false
+        cliKey = cliKey &+ 1
         if was { onClientLost?("与房主的连接断开了") }
     }
 }
@@ -401,6 +469,14 @@ extension PKBle: CBPeripheralDelegate {
             cliReady = true
             onConnected?()
         }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic.uuid == PK_BLE_RX else { return }
+        cliKey = cliKey &+ 1          // 作废那条兜底定时器
+        if error == nil, !cliQ.isEmpty { cliQ.removeFirst() }
+        cliWriting = false
+        pumpClient()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
